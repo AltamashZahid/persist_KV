@@ -5,6 +5,7 @@
 //       db.put(b"user:1", b"alice")
 //       db.get(b"user:1")                     # b"alice", or None if missing
 //       db.scan(b"user:", b"user:~")          # [(key, value), ...] in key order
+//       db.multi_get([b"a", b"b"])            # [value or None, ...], one consistent state
 //
 // Keys and values are bytes (str is accepted and encoded as UTF-8); get/scan return bytes.
 //
@@ -56,6 +57,29 @@ class PyDB {
     }
     if (!found) return py::none();
     return py::bytes(value);
+  }
+
+  // Values for several keys (any order), all read from one consistent state:
+  // a write batch can never land between two of the reads. None for missing keys.
+  py::list multi_get(const std::vector<std::string>& keys) {
+    std::vector<std::string> values(keys.size());
+    std::vector<char> found(keys.size(), 0);
+    {
+      // view() holds the tree lock; only C++ runs inside it, with the GIL released.
+      py::gil_scoped_release nogil;
+      db().view([&](pkv::ReadView& v) {
+        for (size_t i = 0; i < keys.size(); i++) found[i] = v.get(keys[i], &values[i]);
+      });
+    }
+    py::list out;
+    for (size_t i = 0; i < keys.size(); i++) {
+      if (found[i]) {
+        out.append(py::bytes(values[i]));
+      } else {
+        out.append(py::none());
+      }
+    }
+    return out;
   }
 
   bool remove(const std::string& key) {
@@ -189,6 +213,8 @@ PYBIND11_MODULE(persistkv, m) {
            py::arg("background_checkpoints") = true)
       .def("put", &PyDB::put, py::arg("key"), py::arg("value"))
       .def("get", &PyDB::get, py::arg("key"), "Value as bytes, or None if the key is missing.")
+      .def("multi_get", &PyDB::multi_get, py::arg("keys"),
+           "Values (bytes or None) for several keys, all read from one consistent state.")
       .def("remove", &PyDB::remove, py::arg("key"), "Whether the key existed.")
       .def("write", &PyDB::write, py::arg("batch"))
       .def("scan", &PyDB::scan, py::arg("lo") = "", py::arg("hi") = "", py::arg("limit") = 0)

@@ -5,6 +5,7 @@
 #include <memory>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <random>
@@ -896,6 +897,167 @@ TEST(concurrent_readers_writers_and_background_checkpoints) {
   std::map<std::string, std::string> all;
   for (auto& m : models) all.insert(m.begin(), m.end());
   CHECK(dump(db) == all);
+  CHECK_HEALTHY(db);
+}
+
+TEST(view_reads_match_get) {
+  std::string dir = freshDir("view_reads");
+  DB db(dir, fastOptions());
+  for (int i = 0; i < 2000; i += 2) db.put(key(i), value(i));
+  // Expected results come from the DB API, outside the view: no DB call may
+  // be made from inside it.
+  std::map<std::string, std::string> expected = dump(db);
+  std::vector<std::string> expected_reverse;
+  db.scanRawReverse(key(500), key(600), [&](const char* k, size_t kn, const char*, size_t) {
+    expected_reverse.emplace_back(k, kn);
+    return true;
+  });
+
+  db.view([&](ReadView& v) {
+    std::string got;
+    for (int i = 0; i < 2000; i++) {
+      bool found = v.get(key(i), &got);
+      CHECK(found == (i % 2 == 0));
+      if (found) CHECK(got == value(i));
+
+      std::string raw;
+      CHECK(v.getRaw(key(i), [&](const char* p, size_t n) { raw.assign(p, n); }) == found);
+      if (found) CHECK(raw == value(i));
+    }
+
+    std::vector<std::string> keys;
+    for (int i = 100; i < 200; i++) keys.push_back(key(i));
+    std::vector<int> hits;
+    v.multiGetRaw(keys, [&](size_t idx, const char* p, size_t n) {
+      CHECK(std::string(p, n) == value(100 + static_cast<int>(idx)));
+      hits.push_back(static_cast<int>(idx));
+    });
+    CHECK(hits.size() == 50);
+
+    std::map<std::string, std::string> scanned, raw_scanned;
+    v.scan("", "", [&](const std::string& k, const std::string& val) {
+      scanned[k] = val;
+      return true;
+    });
+    v.scanRaw("", "", [&](const char* k, size_t kn, const char* val, size_t vn) {
+      raw_scanned[std::string(k, kn)] = std::string(val, vn);
+      return true;
+    });
+    CHECK(scanned == expected);
+    CHECK(raw_scanned == expected);
+
+    std::vector<std::string> reverse;
+    v.scanRawReverse(key(500), key(600), [&](const char* k, size_t kn, const char*, size_t) {
+      reverse.emplace_back(k, kn);
+      return true;
+    });
+    CHECK(reverse == expected_reverse);
+    CHECK(reverse.size() == 50);
+
+    CHECK_THROWS(v.get("", &got), Error);  // keys are validated as in DB::get
+  });
+}
+
+// The real proof: every view sees A + B == 1000 while batches move units
+// between A and B.
+//
+// Without a view, a reader doing
+//     db.get("A", &a); db.get("B", &b);
+// takes and drops the tree lock twice, and a batch can be applied in
+// between: it then sees A from before the transfer and B from after, a sum
+// of 999 or 1001 here (900 or 1100 with transfers of 100). This test fails
+// that way when its reader is changed to two separate gets.
+TEST(view_sees_atomic_batches_consistently) {
+  std::string dir = freshDir("view_consistency");
+  DB db(dir, fastOptions());
+  db.put("A", "500");
+  db.put("B", "500");
+
+  const int kWriters = 2, kTransfersPerWriter = 2000, kReaders = 4;
+  std::atomic<bool> writers_done(false);
+  std::atomic<long> views(0);
+  std::atomic<int> bad_sums(0);
+  std::vector<std::unique_ptr<Thread>> threads;
+
+  for (int w = 0; w < kWriters; w++) {
+    threads.emplace_back(new Thread());
+    threads.back()->start([&, w] {
+      std::mt19937 rng(w);
+      for (int i = 0; i < kTransfersPerWriter; i++) {
+        long a = 0, b = 0;
+        db.view([&](ReadView& v) {
+          std::string s;
+          v.get("A", &s);
+          a = std::atol(s.c_str());
+          v.get("B", &s);
+          b = std::atol(s.c_str());
+        });
+        // Both values come from one snapshot, so the new pair always sums to
+        // 1000, even when another writer's batch lands first.
+        long d = rng() % 2 ? 1 : -1;
+        WriteBatch batch;
+        batch.put("A", std::to_string(a - d));
+        batch.put("B", std::to_string(b + d));
+        db.write(batch);
+      }
+    });
+  }
+  for (int r = 0; r < kReaders; r++) {
+    threads.emplace_back(new Thread());
+    threads.back()->start([&] {
+      while (!writers_done) {
+        long a = 0, b = 0;
+        db.view([&](ReadView& v) {
+          // (No CHECK here: a throw on a worker thread would terminate.)
+          std::string s;
+          if (v.get("A", &s)) a = std::atol(s.c_str());
+          if (v.get("B", &s)) b = std::atol(s.c_str());
+        });
+        if (a + b != 1000) bad_sums++;
+        views++;
+      }
+    });
+  }
+  for (int w = 0; w < kWriters; w++) threads[w]->join();
+  writers_done = true;
+  for (auto& t : threads) t->join();
+
+  std::printf("         (%ld views, %d inconsistent)\n", static_cast<long>(views), static_cast<int>(bad_sums));
+  CHECK(views > 0);
+  CHECK(bad_sums == 0);
+  std::string a, b;
+  CHECK(db.get("A", &a) && db.get("B", &b));
+  CHECK(std::atol(a.c_str()) + std::atol(b.c_str()) == 1000);
+  CHECK_HEALTHY(db);
+}
+
+TEST(view_propagates_exceptions) {
+  std::string dir = freshDir("view_exceptions");
+  DB db(dir, fastOptions());
+  db.put("k", "v");
+
+  bool caught = false;
+  try {
+    db.view([&](ReadView& v) {
+      std::string s;
+      CHECK(v.get("k", &s));
+      throw std::runtime_error("boom");
+    });
+  } catch (const std::runtime_error& e) {
+    caught = std::string(e.what()) == "boom";
+  }
+  CHECK(caught);
+
+  // If the view leaked its shared lock, this put (which takes the tree lock
+  // exclusively) would deadlock. Run it on another thread too, which is how
+  // a leaked lock would show up for other callers.
+  db.put("k", "v2");
+  Thread t;
+  t.start([&] { db.put("k2", "v3"); });
+  t.join();
+  std::string s;
+  CHECK(db.get("k", &s) && s == "v2");
+  CHECK(db.get("k2", &s) && s == "v3");
   CHECK_HEALTHY(db);
 }
 

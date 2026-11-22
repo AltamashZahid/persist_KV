@@ -291,6 +291,49 @@ void DB::scanRaw(const std::string& lo, const std::string& hi, const RawScanFn& 
   tree_.scanRaw(lo, hi.empty() ? nullptr : &hi, fn);
 }
 
+// ---------------------------------------------------------------------------
+// Read views
+// ---------------------------------------------------------------------------
+
+void DB::view(const ViewFn& fn) {
+  ensureUsable();
+  SharedLock lock(tree_mu_);  // released on return or exception
+  ReadView v(tree_);
+  fn(v);
+}
+
+// The ReadView methods run inside DB::view(), which already holds tree_mu_
+// shared. They must not lock it again: SharedMutex is writer-preferring, so
+// a second lockShared() in the same thread blocks behind a waiting writer,
+// which in turn waits for the first one.
+
+bool ReadView::get(const std::string& key, std::string* value) {
+  DB::validate(key, nullptr);
+  return tree_.get(key, value);
+}
+
+bool ReadView::getRaw(const std::string& key, const RawValueFn& fn) {
+  DB::validate(key, nullptr);
+  return tree_.getRaw(key, fn);
+}
+
+void ReadView::multiGetRaw(const std::vector<std::string>& sorted_keys, const MultiValueFn& fn) {
+  for (const std::string& key : sorted_keys) DB::validate(key, nullptr);
+  tree_.multiGetRaw(sorted_keys, fn);
+}
+
+void ReadView::scan(const std::string& lo, const std::string& hi, const ScanFn& fn) {
+  tree_.scan(lo, hi.empty() ? nullptr : &hi, fn);
+}
+
+void ReadView::scanRaw(const std::string& lo, const std::string& hi, const RawScanFn& fn) {
+  tree_.scanRaw(lo, hi.empty() ? nullptr : &hi, fn);
+}
+
+void ReadView::scanRawReverse(const std::string& lo, const std::string& hi_exclusive, const RawScanFn& fn) {
+  tree_.scanRawReverse(hi_exclusive.empty() ? nullptr : &hi_exclusive, lo, fn);
+}
+
 uint64_t DB::size() {
   SharedLock lock(tree_mu_);
   return pager_.meta().key_count;

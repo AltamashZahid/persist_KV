@@ -122,6 +122,50 @@ def test_threads_share_one_db(path):
         assert s["commit_groups"] <= s["commit_batches"]
 
 
+def test_multi_get(path):
+    with persistkv.DB(path, sync_writes=False) as db:
+        db.put(b"b", b"2")
+        db.put(b"a", b"1")
+        # Any order, duplicates allowed, None for missing keys.
+        assert db.multi_get([b"b", b"missing", b"a", b"b"]) == [b"2", None, b"1", b"2"]
+        assert db.multi_get([]) == []
+        with pytest.raises(persistkv.Error):
+            db.multi_get([b"a", b""])  # empty keys are invalid
+
+
+def test_multi_get_sees_batches_atomically(path):
+    """Transfers between A and B keep A + B == 1000; every multi_get must see that."""
+    with persistkv.DB(path, sync_writes=False) as db:
+        db.put(b"A", b"500")
+        db.put(b"B", b"500")
+        done = threading.Event()
+        bad = []
+
+        def writer():
+            for i in range(1000):
+                a, b = (int(v) for v in db.multi_get([b"A", b"B"]))
+                d = 1 if i % 2 else -1
+                batch = persistkv.WriteBatch()
+                batch.put(b"A", str(a - d))
+                batch.put(b"B", str(b + d))
+                db.write(batch)
+            done.set()
+
+        def reader():
+            while not done.is_set():
+                a, b = db.multi_get([b"A", b"B"])
+                if int(a) + int(b) != 1000:
+                    bad.append((a, b))
+
+        threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert bad == []
+        assert db.check_integrity() == ""
+
+
 def test_destroy(path):
     with persistkv.DB(path) as db:
         db.put(b"k", b"v")

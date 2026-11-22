@@ -50,6 +50,17 @@ db.write(batch);
 - **Concurrency:** readers run in parallel. Concurrent writers are combined by **group
   commit** into one fsync. **Checkpoints run on a background thread**, and their disk
   I/O does not block reads or writes.
+- **Consistent multi-key reads:** separate `get` calls can straddle a `WriteBatch`
+  and see a state that never existed. `view()` runs several reads under one shared
+  lock, so they all see the same state:
+  ```cpp
+  db.view([&](pkv::ReadView& v) {
+    std::string a, b;
+    v.get("A", &a);
+    v.get("B", &b);  // a + b always reflects whole batches
+  });
+  ```
+  ([GUIDE.md](GUIDE.md#read-views-consistent-multi-key-reads) explains the anomaly and the trade-off.)
 - **Fail-safe errors:** if applying a change fails midway, the DB refuses further calls
   and never writes the half-applied state to disk. Reopening recovers from the WAL.
 - **Python bindings** (pybind11): `import persistkv`. The GIL is released inside the
@@ -61,7 +72,7 @@ db.write(batch);
 mingw32-make          # Windows (MinGW); use `make` on Linux/macOS
 # or: cmake -S . -B build && cmake --build build && ctest --test-dir build
 
-./unit_tests          # 18 tests: model comparisons, overflow, batches, concurrency
+./unit_tests          # 32 tests: model comparisons, overflow, batches, concurrency, read views
 ./crash_test          # 14 targeted crash points + 40 randomized crash runs
 ./crash_test fuzz 500 # 500 randomized crash runs (CI runs this on every push)
 ./bench 50000         # throughput numbers
@@ -75,7 +86,7 @@ ThreadSanitizer) and Windows (MSVC), and builds and tests the Python module on b
 
 ```sh
 pip install .                       # compiles the engine + bindings into one module
-python -m pytest python/tests -q    # 11 tests
+python -m pytest python/tests -q    # 13 tests
 ```
 
 ```python
@@ -85,6 +96,7 @@ with persistkv.DB("mydb") as db:
     db.put(b"user:1", b"alice")
     db.get(b"user:1")                 # b"alice", or None
     db.scan_prefix(b"user:")          # [(key, value), ...] in key order
+    db.multi_get([b"acct:a", b"acct:b"])  # one consistent state; None if missing
     batch = persistkv.WriteBatch()    # atomic, one fsync
     batch.put(b"acct:a", b"90")
     batch.put(b"acct:b", b"110")
@@ -151,14 +163,16 @@ PersistKV
 | Overflow and sizing | Values at every size boundary up to 1 MiB; chains freed and reused; dense packing of small entries |
 | Batches | Atomic commit, and a batch torn mid-record is discarded entirely |
 | Concurrency | 4 writers + 4 readers with constant background checkpoints; readers verify they never see a torn value; recovery afterwards. ThreadSanitizer in CI |
+| Read views | 2 writers move units between A and B in atomic batches while 4 readers check A + B == 1000 in every `view()` (millions of views, 0 inconsistent; the same reader with two separate `get`s sees thousands of wrong sums). An exception thrown inside a view releases the lock |
 | Crash: targeted | The engine is killed at 14 exact points (torn WAL record, torn page, between every checkpoint step). Recovery must reproduce exactly the acknowledged operations |
 | Crash: fuzzer | Random workloads (single ops, batches, overflow-sized values) crashed at random points. Half are crashed **again during recovery** |
-| Python | 11 pytest tests for the bindings: persistence, overflow values, atomic batches, threads sharing group commit |
+| Python | 13 pytest tests for the bindings: persistence, overflow values, atomic batches, threads sharing group commit, consistent `multi_get` |
 
-Latest full local run (Windows, MinGW g++ 6.3): the unit tests passed 3 times in a row
-(54/54), the targeted crash tests passed 14/14, the 500-run crash fuzzer had 0 failures
-(443 runs crashed mid-workload, 209 crashed again during recovery), and pytest passed
-11/11.
+Latest full local run: on Windows (MinGW g++ 6.3) the unit tests passed 32/32, the
+targeted crash tests 14/14, and the 100-run crash fuzzer had 0 failures; pytest passed
+13/13. On Linux (GCC 15, WSL) ctest passed, the unit tests passed 32/32 under
+ASan + UBSan and under ThreadSanitizer with no reports, and the 100-run fuzzer had 0
+failures.
 
 ## Performance
 

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +34,43 @@ struct Options {
   // runs the checkpoint itself.
   bool background_checkpoints = true;
 };
+
+class DB;
+
+// A consistent, read-only view of the database, passed to the callback of
+// DB::view(). Every read through it sees the same state: the tree lock is
+// held (shared) for the whole callback, and write batches are applied under
+// the exclusive lock, so no batch can land between two reads of one view.
+//
+// Separate DB::get calls do not have this property. With A=500, B=500 and a
+// batch moving 100 from A to B, get(A) + get(B) can return 900 or 1100;
+// inside one view it is always 1000.
+//
+// A ReadView exists only for the duration of the callback; it cannot be
+// copied, moved or kept. The methods behave like the DB methods of the same
+// name. They do not lock anything themselves: the view already holds the
+// lock. For the same reason, do not call any DB method (get, put, write,
+// scan, view, ...) from inside the callback: the shared lock is
+// writer-preferring, so taking it again while a writer waits deadlocks.
+class ReadView {
+ public:
+  ReadView(const ReadView&) = delete;
+  ReadView& operator=(const ReadView&) = delete;
+
+  bool get(const std::string& key, std::string* value);
+  bool getRaw(const std::string& key, const RawValueFn& fn);
+  void multiGetRaw(const std::vector<std::string>& sorted_keys, const MultiValueFn& fn);
+  void scan(const std::string& lo, const std::string& hi, const ScanFn& fn);
+  void scanRaw(const std::string& lo, const std::string& hi, const RawScanFn& fn);
+  void scanRawReverse(const std::string& lo, const std::string& hi_exclusive, const RawScanFn& fn);
+
+ private:
+  friend class DB;
+  explicit ReadView(BTree& tree) : tree_(tree) {}
+  BTree& tree_;
+};
+
+using ViewFn = std::function<void(ReadView& view)>;
 
 struct DBStats {
   uint64_t keys = 0;
@@ -73,8 +111,8 @@ struct DBStats {
 // enters a failed state: every later call throws, and nothing more is
 // written to the data file. Reopening recovers from the WAL.
 //
-// Do not call DB methods from inside a scan() callback; scan holds the tree
-// lock while it runs.
+// Do not call DB methods from inside a scan() or view() callback; both hold
+// the tree lock while they run.
 class DB {
  public:
   static constexpr const char* kDataFile = "data.db";
@@ -118,6 +156,12 @@ class DB {
   // tree's upper levels. May return fewer (a small range has few pages).
   std::vector<std::string> splitPoints(const std::string& lo, const std::string& hi, size_t parts);
 
+  // Runs fn with a ReadView whose reads all see one consistent state (see
+  // ReadView). Takes the shared tree lock once and holds it until fn returns
+  // or throws; exceptions from fn propagate. Writers wait while a view is
+  // open, so keep fn short, and do not call DB methods from inside it.
+  void view(const ViewFn& fn);
+
   void checkpoint();  // synchronous
   uint64_t size();
   std::string checkIntegrity();
@@ -131,6 +175,7 @@ class DB {
   static void destroy(const std::string& dir);
 
  private:
+  friend class ReadView;  // for validate()
   struct Writer;
 
   static void validate(const std::string& key, const std::string* value);

@@ -555,7 +555,7 @@ that.
 ### The locks
 | Lock | Type | Protects | Held by |
 |---|---|---|---|
-| `tree_mu_` | reader-writer | the B+Tree pages and the meta page | `get`/`scan`: **shared** (many at once). Applying a commit and taking a checkpoint snapshot: **exclusive**, in memory only |
+| `tree_mu_` | reader-writer | the B+Tree pages and the meta page | `get`/`scan`/`view`: **shared** (many at once). Applying a commit and taking a checkpoint snapshot: **exclusive**, in memory only |
 | `wal_mu_` | mutex | the active WAL, LSN counter, log rotation | the group-commit leader (append + fsync + apply), and the checkpoint snapshot |
 | `commit_mu_` + condvar | mutex | the writer queue | every writer, briefly |
 | `ckpt_run_mu_` | mutex | "one checkpoint at a time" | `runCheckpoint` |
@@ -574,6 +574,57 @@ single global order that cycle can't form.
   tree lock while writing.
 - **Writer with writer:** they don't run side by side, but they *share* fsyncs (group
   commit).
+
+### Read views: consistent multi-key reads
+
+**The anomaly.** Each `get` takes the shared tree lock, reads, and releases it. A
+`WriteBatch` is applied under the exclusive lock, so it can land *between* two gets.
+Take accounts A = 500 and B = 500, and a batch that moves 100 from A to B. A reader
+doing `get(A)` then `get(B)` can read A before the batch (500) and B after it (600),
+and compute 1100, a total that never existed. Every single get was correct; the pair
+was not. (Run the other way round, it sees 900.)
+
+**The fix.** `db.view(fn)` takes the shared lock **once** and runs `fn` with a
+`ReadView`; every read through the view happens under that one lock. A batch needs the
+exclusive lock, so it applies either entirely before the view or entirely after it:
+the reads see one instant. `view()` holds the lock in an RAII guard, so an exception
+thrown from `fn` releases it on the way out.
+
+```cpp
+db.view([&](pkv::ReadView& v) {
+  std::string a, b;
+  v.get("A", &a);
+  v.get("B", &b);   // a + b == 1000, always
+});
+```
+
+The test `view_sees_atomic_batches_consistently` proves it: 2 writers move units
+between A and B in batches while 4 readers check A + B == 1000 in millions of views.
+With two separate `db.get` calls instead, the same readers see thousands of wrong sums
+per run.
+
+**No recursive locking.** `ReadView` methods call the B+Tree directly and never lock
+`tree_mu_` again. That is not just an optimisation: the reader-writer lock is
+*writer-preferring* (a waiting writer blocks new readers, so writers cannot starve).
+If a thread inside a view took the shared lock a second time while a writer was
+waiting, the second lock would wait for the writer, and the writer would wait for the
+first lock: a deadlock inside one thread. The same rule applies to user code: never call
+a `DB` method from inside the callback. `ReadView` cannot be copied or moved, and only
+`DB` can construct it, so it cannot outlive the callback. Keys are validated exactly as
+`DB::get` validates them.
+
+**The cost.** While a view is open, writers wait: the commit leader needs the exclusive
+lock to apply its batch (its WAL append and fsync still proceed). Keep views short: read
+what you need, then compute outside. A long scan inside a view delays every writer for
+its whole length.
+
+**The real fix: MVCC.** Production engines (PostgreSQL, InnoDB, RocksDB snapshots) tag
+every version of a value with the LSN (or transaction id) that wrote it. A snapshot is
+just "the LSN when I started"; reads skip newer versions, and old versions are cleaned
+up once no snapshot needs them. Readers then take no lock that writers wait for. Here
+that would mean keeping old versions in pages (or a version chain) and garbage
+collecting them at checkpoints, which is a larger change; `view()` gives the same
+consistency now at the price of blocking writers.
 
 ### Portable threads
 The MinGW toolchain used here has no `std::thread`/`std::mutex`. So `sync.h` wraps
@@ -630,7 +681,7 @@ which allows 2³² pages × 4 KB = 16 TiB.
 | Writers apply one at a time under the tree lock | **Latch crabbing**: per-node latches, released once a child is "safe" |
 | A long scan holds the shared lock and delays writers | **MVCC**: readers see a snapshot and never block writers |
 | No prefix compression | Store a shared prefix once per node to raise fanout |
-| No multi-key transactions with isolation | A transaction manager with locks or MVCC |
+| Consistent multi-key reads (`view()`) block writers while open; no read-write transactions | MVCC snapshots for reads; a transaction manager with locks or MVCC for read-write transactions |
 | Little-endian only | Explicit byte-order encoding |
 | No directory fsync after creating files (Linux) | fsync the directory, so a new file's directory entry is durable |
 
