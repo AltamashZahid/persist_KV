@@ -1086,6 +1086,31 @@ TEST(group_commit_shares_fsyncs_between_threads) {
   CHECK_HEALTHY(db);
 }
 
+TEST(group_commit_off_fsyncs_every_commit) {
+  std::string dir = freshDir("no_group_commit");
+  Options o;
+  o.sync_writes = false;  // the count of WAL syncs is what matters, not their cost
+  o.group_commit = false;
+  const int kThreads = 8, kPerThread = 100;
+  {
+    DB db(dir, o);
+    std::vector<std::unique_ptr<Thread>> threads;
+    for (int t = 0; t < kThreads; t++) {
+      threads.emplace_back(new Thread());
+      threads.back()->start([&, t] {
+        for (int i = 0; i < kPerThread; i++) db.put(key(t * kPerThread + i), value(i));
+      });
+    }
+    for (auto& t : threads) t->join();
+    DBStats s = db.stats();
+    CHECK(s.commit_batches == kThreads * kPerThread);
+    CHECK(s.commit_groups == s.commit_batches);  // every commit logged on its own
+    CHECK_HEALTHY(db);
+  }
+  DB db(dir, o);
+  CHECK(db.size() == kThreads * kPerThread);
+}
+
 int main(int argc, char** argv) {
   std::string filter = argc > 1 ? argv[1] : "";
   int passed = 0, failed = 0;

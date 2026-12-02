@@ -33,6 +33,10 @@ struct Options {
   // checkpoint's disk I/O. When false, the writer that crosses a threshold
   // runs the checkpoint itself.
   bool background_checkpoints = true;
+  // Let the writer at the front of the commit queue log every queued batch
+  // with one fsync (group commit). When false, each commit is logged and
+  // fsynced on its own; this exists to measure what group commit buys.
+  bool group_commit = true;
 };
 
 class DB;

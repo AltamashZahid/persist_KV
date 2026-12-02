@@ -158,11 +158,12 @@ void DB::commit(const WriteBatch& batch) {
     return;
   }
 
-  // We are the leader: take every queued batch (up to a size limit).
+  // We are the leader: take every queued batch (up to a size limit), or only
+  // our own when group commit is off.
   std::vector<Writer*> group;
   size_t bytes = 0;
   for (Writer* x : writers_) {
-    if (!group.empty() && bytes + x->batch->byteSize() > kMaxGroupBytes) break;
+    if (!group.empty() && (!options_.group_commit || bytes + x->batch->byteSize() > kMaxGroupBytes)) break;
     group.push_back(x);
     bytes += x->batch->byteSize();
   }

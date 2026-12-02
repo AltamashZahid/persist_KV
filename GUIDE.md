@@ -392,9 +392,17 @@ writer C ──┘           1. append A, B, C to the WAL
 3. It marks them done and wakes everyone, and the next writer in line becomes the next
    leader.
 
-The result: 16 threads committed 2,000 durable writes with **236 fsyncs**, 4.3× the
-single-thread throughput. There is no loss of safety, because no writer returns before
-the fsync covering its batch has finished.
+There is no loss of safety, because no writer returns before the fsync covering its
+batch has finished.
+
+**Measuring it fairly.** `Options::group_commit = false` makes each leader commit only
+its own batch: same threads, same queue, one fsync per write. That is the right
+baseline, and `./bench group DIR` compares the two from 1 to 32 threads, timing every
+put. With 16 threads (median of 3 runs), 3,200 durable writes needed **364 fsyncs**
+(8.8 writes per fsync): **6,690 writes/s against 869 without group commit (7.7×)** and
+968 for one thread (6.9×), with median latency 2.1 ms instead of 17.7 ms. A group settles
+at about half the threads, because writers that arrive during an fsync form the next
+group. The README's benchmark section has the full tables.
 
 ### Torn tails
 Replay reads records until one is incomplete or fails its CRC, then truncates the file
